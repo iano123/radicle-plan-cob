@@ -282,9 +282,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command {
         Commands::Open { title, description, labels: _ } => {
-            let mut plans = Plans::open(&repo)?;
-            let signer = profile.signer()?;
             let desc = description.unwrap_or_default();
+            let signer = profile.signer()?;
+            let mut plans = Plans::open(&repo)?;
 
             let (id, plan) = plans.create(title.clone(), desc, vec![], &signer)?;
 

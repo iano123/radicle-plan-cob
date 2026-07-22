@@ -30,8 +30,8 @@ use radicle::cob::thread::{Comment, CommentId, Thread};
 use radicle::cob::{op, store, ActorId, Embed, EntryId, ObjectId, TypeName};
 use radicle::cob::{thread, TitleError};
 use radicle::crypto;
+use radicle::cob::store::access::{ReadOnly, WriteAs};
 use radicle::identity::doc::DocError;
-use radicle::node::device::Device;
 use radicle::node::NodeId;
 use radicle::prelude::{Did, Doc, ReadRepository, RepoId};
 use radicle::storage::{HasRepoId, RepositoryError, SignRepository, WriteRepository};
@@ -167,7 +167,10 @@ impl store::Cob for Plan {
     }
 }
 
-impl<R: ReadRepository> cob::Evaluate<R> for Plan {
+impl<R: ReadRepository> cob::Evaluate<R> for Plan
+where
+    R: cob::Store<Namespace = NodeId>,
+{
     type Error = Error;
 
     fn init(entry: &cob::Entry, repo: &R) -> Result<Self, Self::Error> {
@@ -381,7 +384,7 @@ impl Plan {
                     }
                 }
                 if let Some(comment_author) = found_author {
-                    Authorization::from(*actor == comment_author)
+                    Authorization::from(*actor == *comment_author)
                 } else {
                     Authorization::Unknown
                 }
@@ -393,11 +396,21 @@ impl Plan {
 
 /// Plans store for a repository.
 pub struct Plans<'a, R> {
-    raw: store::Store<'a, Plan, R>,
+    raw: store::Store<'a, Plan, R, ReadOnly>,
+}
+
+impl<'a, R> Plans<'a, R>
+where
+    R: ReadRepository + cob::Store<Namespace = NodeId>,
+{
+    /// Iterate over all plans.
+    pub fn all(&self) -> Result<impl ExactSizeIterator<Item = Result<(ObjectId, Plan), store::Error>> + use<'a, R>, store::Error> {
+        self.raw.all()
+    }
 }
 
 impl<'a, R> Deref for Plans<'a, R> {
-    type Target = store::Store<'a, Plan, R>;
+    type Target = store::Store<'a, Plan, R, ReadOnly>;
 
     fn deref(&self) -> &Self::Target {
         &self.raw
@@ -406,7 +419,7 @@ impl<'a, R> Deref for Plans<'a, R> {
 
 impl<R> HasRepoId for Plans<'_, R>
 where
-    R: ReadRepository,
+    R: ReadRepository + HasRepoId,
 {
     fn rid(&self) -> RepoId {
         self.raw.as_ref().id()
@@ -445,10 +458,9 @@ impl<'a, R> Plans<'a, R>
 where
     R: ReadRepository + cob::Store<Namespace = NodeId>,
 {
-    /// Open a plans store.
+    /// Open a plans store (read-only).
     pub fn open(repository: &'a R) -> Result<Self, RepositoryError> {
-        let identity = repository.identity_head()?;
-        let raw = store::Store::open(repository)?.identity(identity);
+        let raw = store::Store::open(repository, ReadOnly)?;
         Ok(Self { raw })
     }
 }
@@ -458,32 +470,35 @@ where
     R: WriteRepository + cob::Store<Namespace = NodeId>,
 {
     /// Create a new plan.
-    pub fn create<G>(
+    pub fn create<'b, G>(
         &mut self,
         title: String,
         description: String,
         embeds: Vec<Embed<Uri>>,
-        signer: &Device<G>,
+        signer: &'b G,
     ) -> Result<(ObjectId, Plan), Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         use nonempty::NonEmpty;
 
         let action = Action::Open {
-            title,
-            description,
+            title: title.clone(),
+            description: description.clone(),
             embeds: embeds.clone(),
         };
         let actions = NonEmpty::new(action);
 
-        self.raw.create("Create plan", actions, embeds, signer).map_err(Error::from)
+        let access = WriteAs::new(signer);
+        let mut write_store = store::Store::open(self.raw.as_ref(), access)?;
+        let (id, plan) = write_store.create("Create plan", actions, embeds)?;
+        Ok((id, plan))
     }
 }
 
 impl<R> Plans<'_, R>
 where
-    R: ReadRepository + cob::Store,
+    R: ReadRepository + cob::Store<Namespace = NodeId>,
 {
     /// Get a plan.
     pub fn get(&self, id: &ObjectId) -> Result<Option<Plan>, store::Error> {
@@ -492,7 +507,7 @@ where
 
     /// Plans count by state.
     pub fn counts(&self) -> Result<PlanCounts, Error> {
-        let all = self.all()?;
+        let all = self.raw.all()?;
         let counts = all
             .filter_map(|s| s.ok())
             .fold(PlanCounts::default(), |mut counts, (_, p)| {
@@ -565,26 +580,28 @@ where
     fn transaction<G, F>(
         &mut self,
         message: &str,
-        signer: &Device<G>,
+        signer: &G,
         operations: F,
     ) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
         F: FnOnce(&mut store::Transaction<Plan, R>) -> Result<(), store::Error>,
     {
         let mut tx = store::Transaction::default();
         operations(&mut tx)?;
 
-        let (plan, commit) = tx.commit(message, self.id, &mut self.store.raw, signer)?;
+        let access = WriteAs::new(signer);
+        let mut write_store = store::Store::open(self.store.raw.as_ref(), access)?;
+        let (plan, commit) = tx.commit(message, self.id, &mut write_store)?;
         self.plan = plan;
 
         Ok(commit)
     }
 
     /// Set the plan status.
-    pub fn set_status<G>(&mut self, status: PlanStatus, signer: &Device<G>) -> Result<EntryId, Error>
+    pub fn set_status<G>(&mut self, status: PlanStatus, signer: &G) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         self.transaction("Set status", signer, |tx| {
             tx.push(Action::SetStatus { status })
@@ -592,9 +609,9 @@ where
     }
 
     /// Edit the plan title.
-    pub fn edit_title<G>(&mut self, title: impl ToString, signer: &Device<G>) -> Result<EntryId, Error>
+    pub fn edit_title<G>(&mut self, title: impl ToString, signer: &G) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         let title = Title::try_from(title.to_string())?;
         self.transaction("Edit title", signer, |tx| {
@@ -607,10 +624,10 @@ where
         &mut self,
         description: impl ToString,
         embeds: Vec<Embed<Uri>>,
-        signer: &Device<G>,
+        signer: &G,
     ) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         let description = description.to_string();
         self.transaction("Edit description", signer, |tx| {
@@ -625,10 +642,10 @@ where
         description: Option<String>,
         estimate: Option<String>,
         affected_files: Vec<String>,
-        signer: &Device<G>,
+        signer: &G,
     ) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         let subject = subject.to_string();
         self.transaction("Add task", signer, |tx| {
@@ -646,10 +663,10 @@ where
         &mut self,
         task_id: TaskId,
         commit: radicle::git::Oid,
-        signer: &Device<G>,
+        signer: &G,
     ) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         self.transaction("Link task to commit", signer, |tx| {
             tx.push(Action::LinkTaskToCommit { task_id, commit })
@@ -664,10 +681,10 @@ where
         description: Option<Option<String>>,
         estimate: Option<Option<String>>,
         affected_files: Option<Vec<String>>,
-        signer: &Device<G>,
+        signer: &G,
     ) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         self.transaction("Edit task", signer, |tx| {
             tx.push(Action::EditTask {
@@ -681,9 +698,9 @@ where
     }
 
     /// Remove a task from the plan.
-    pub fn remove_task<G>(&mut self, task_id: TaskId, signer: &Device<G>) -> Result<EntryId, Error>
+    pub fn remove_task<G>(&mut self, task_id: TaskId, signer: &G) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         self.transaction("Remove task", signer, |tx| {
             tx.push(Action::RemoveTask { task_id })
@@ -691,9 +708,9 @@ where
     }
 
     /// Link an issue to the plan.
-    pub fn link_issue<G>(&mut self, issue_id: ObjectId, signer: &Device<G>) -> Result<EntryId, Error>
+    pub fn link_issue<G>(&mut self, issue_id: ObjectId, signer: &G) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         self.transaction("Link issue", signer, |tx| {
             tx.push(Action::LinkIssue { issue_id })
@@ -701,9 +718,9 @@ where
     }
 
     /// Unlink an issue from the plan.
-    pub fn unlink_issue<G>(&mut self, issue_id: ObjectId, signer: &Device<G>) -> Result<EntryId, Error>
+    pub fn unlink_issue<G>(&mut self, issue_id: ObjectId, signer: &G) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         self.transaction("Unlink issue", signer, |tx| {
             tx.push(Action::UnlinkIssue { issue_id })
@@ -711,9 +728,9 @@ where
     }
 
     /// Link a patch to the plan.
-    pub fn link_patch<G>(&mut self, patch_id: ObjectId, signer: &Device<G>) -> Result<EntryId, Error>
+    pub fn link_patch<G>(&mut self, patch_id: ObjectId, signer: &G) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         self.transaction("Link patch", signer, |tx| {
             tx.push(Action::LinkPatch { patch_id })
@@ -721,9 +738,9 @@ where
     }
 
     /// Unlink a patch from the plan.
-    pub fn unlink_patch<G>(&mut self, patch_id: ObjectId, signer: &Device<G>) -> Result<EntryId, Error>
+    pub fn unlink_patch<G>(&mut self, patch_id: ObjectId, signer: &G) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         self.transaction("Unlink patch", signer, |tx| {
             tx.push(Action::UnlinkPatch { patch_id })
@@ -735,10 +752,10 @@ where
         &mut self,
         task_id: TaskId,
         issue_id: ObjectId,
-        signer: &Device<G>,
+        signer: &G,
     ) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         self.transaction("Link task to issue", signer, |tx| {
             tx.push(Action::LinkTaskToIssue { task_id, issue_id })
@@ -751,10 +768,10 @@ where
         body: S,
         reply_to: Option<CommentId>,
         embeds: Vec<Embed<Uri>>,
-        signer: &Device<G>,
+        signer: &G,
     ) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
         S: ToString,
     {
         let body = body.to_string();
@@ -767,10 +784,10 @@ where
     pub fn label<G>(
         &mut self,
         labels: impl IntoIterator<Item = Label>,
-        signer: &Device<G>,
+        signer: &G,
     ) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         let labels: BTreeSet<Label> = labels.into_iter().collect();
         self.transaction("Label", signer, |tx| {
@@ -782,10 +799,10 @@ where
     pub fn assign<G>(
         &mut self,
         assignees: impl IntoIterator<Item = Did>,
-        signer: &Device<G>,
+        signer: &G,
     ) -> Result<EntryId, Error>
     where
-        G: crypto::signature::Signer<crypto::Signature>,
+        G: crypto::Signer,
     {
         let assignees: BTreeSet<Did> = assignees.into_iter().collect();
         self.transaction("Assign", signer, |tx| {
